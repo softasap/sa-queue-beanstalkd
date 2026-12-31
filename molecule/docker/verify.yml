@@ -1,0 +1,89 @@
+---
+# Verify playbook for the docker scenario (what CI runs).
+# beanstalkd is pure userspace — the GOLD acceptance runs in containers too:
+# package + config + service + 11300/tcp listener + PUT/RESERVE job
+# round-trip. No kernel interaction involved.
+- name: Verify beanstalkd installation (docker)
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    beanstalkd_config_file: "{{ '/etc/default/beanstalkd' if ansible_os_family == 'Debian' else '/etc/conf.d/beanstalkd' }}"
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert beanstalkd package present
+      ansible.builtin.assert:
+        that:
+          - "'beanstalkd' in ansible_facts.packages"
+        fail_msg: "beanstalkd package is not installed"
+        success_msg: "beanstalkd package is installed"
+
+    - name: Verify | Stat config file
+      ansible.builtin.stat:
+        path: "{{ beanstalkd_config_file }}"
+      register: beanstalkd_conf
+
+    - name: Verify | Assert config file exists
+      ansible.builtin.assert:
+        that:
+          - beanstalkd_conf.stat.exists
+        fail_msg: "{{ beanstalkd_config_file }} is missing"
+        success_msg: "{{ beanstalkd_config_file }} exists"
+
+    - name: Verify | Collect TCP listeners
+      ansible.builtin.command: ss -tln
+      changed_when: false
+      register: beanstalkd_listeners
+
+    - name: Verify | Assert beanstalkd port 11300/tcp is bound
+      ansible.builtin.assert:
+        that:
+          - "':11300' in beanstalkd_listeners.stdout"
+        fail_msg: "no listener bound on 11300/tcp"
+        success_msg: "beanstalkd listener bound on 11300/tcp"
+
+    - name: Verify | Acceptance | PUT a job and RESERVE it through the daemon
+      # bash /dev/tcp speaks the ASCII beanstalkd protocol WITHOUT nc — the
+      # geerlingguy base images ship none. beanstalkd has no quit verb, so
+      # the read needs a bounded timeout (rc 124 expected and tolerated —
+      # stdout carries the evidence)
+      ansible.builtin.shell: |
+        exec 3<>/dev/tcp/127.0.0.1/11300
+        printf 'put 1 0 5 5\r\nhello\r\nreserve\r\n' >&3
+        timeout 4 cat <&3
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+      register: beanstalkd_putreserve
+      retries: 3
+      delay: 3
+      until: "'RESERVED' in beanstalkd_putreserve.stdout"
+
+    - name: Verify | Acceptance | Assert the job round-trips
+      vars:
+        beanstalkd_job_id: "{{ (beanstalkd_putreserve.stdout | regex_findall('RESERVED (\\d+) 5') | first) | default('?', true) }}"
+      ansible.builtin.assert:
+        that:
+          - "'INSERTED' in beanstalkd_putreserve.stdout"
+          - "'RESERVED' in beanstalkd_putreserve.stdout"
+          - "'hello' in beanstalkd_putreserve.stdout"
+          - beanstalkd_putreserve.stdout is search('RESERVED ' ~ beanstalkd_job_id ~ ' 5\\r?\\n')
+        fail_msg: "beanstalkd did not serve the enqueued job (INSERTED/RESERVED/payload missing)"
+        success_msg: "beanstalkd served the enqueued job (INSERTED + RESERVED {{ beanstalkd_job_id }} 5 + payload hello round-tripped)"
+
+    - name: Verify | Report beanstalkd version
+      ansible.builtin.command: beanstalkd -v
+      changed_when: false
+      register: beanstalkd_version_out
+
+    - name: Verify | Show beanstalkd version
+      ansible.builtin.debug:
+        msg: "beanstalkd reports {{ beanstalkd_version_out.stdout | trim }} (package {{ ansible_facts.packages['beanstalkd'][0].version | default('n/a') }})"

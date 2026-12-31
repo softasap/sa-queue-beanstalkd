@@ -1,0 +1,2 @@
+- src: softasap.sa-queue-beanstalkd
+  name: sa_queue_beanstalkd
