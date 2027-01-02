@@ -1,26 +1,46 @@
 ---
+# tasks file for sa-queue-beanstalkd
 
-  - name: Beanstalkd | Check if my_package is installed
-    command: dpkg-query -W beanstalkd
-    register: beanstalkd_check_deb
-    become: yes
-    failed_when: beanstalkd_check_deb.rc > 1
-    changed_when: beanstalkd_check_deb.rc == 1
+  - name: Beanstalkd | Resolve per-family config file
+    ansible.builtin.set_fact:
+      beanstalkd_config_file: "{{ '/etc/default/beanstalkd' if ansible_os_family == 'Debian' else '/etc/conf.d/beanstalkd' }}"
     tags:
       - beanstalkd
 
-
-  - name: Beanstalkd | Install package
-    apt: pkg=beanstalkd state=present
-    become: yes
-    when: beanstalkd_check_deb.rc == 1
-    notify: restart beanstalkd
+  - name: Beanstalkd | Install package (Debian/Ubuntu)
+    ansible.builtin.apt:
+      name: beanstalkd
+      state: present
+    become: true
+    when: ansible_os_family == 'Debian'
     tags:
       - beanstalkd
 
-  - name: Beanstalkd | Patch settings /etc/default/beanstalkd
-    lineinfile: dest=/etc/default/beanstalkd regexp="{{item.regexp}}" line="{{item.line}}"
-    with_items: "{{beanstalkd_properties}}"
-    when: beanstalkd_properties is defined
-    notify: restart beanstalkd
-    become: yes
+  - name: Beanstalkd | Install package (Alpine)
+    community.general.apk:
+      name: beanstalkd
+      state: present
+    become: true
+    when: ansible_os_family == 'Alpine'
+    tags:
+      - beanstalkd
+
+  - name: Beanstalkd | Patch settings
+    ansible.builtin.lineinfile:
+      dest: "{{ beanstalkd_config_file }}"
+      regexp: "{{ item.regexp }}"
+      line: "{{ item.line }}"
+    with_items: "{{ beanstalkd_properties | default([]) }}"
+    notify: Beanstalkd | restart beanstalkd
+    become: true
+    tags:
+      - beanstalkd
+
+  - name: Beanstalkd | Ensure service running and enabled
+    ansible.builtin.service:
+      name: beanstalkd
+      state: started
+      enabled: true
+    become: true
+    tags:
+      - beanstalkd

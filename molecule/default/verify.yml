@@ -1,0 +1,150 @@
+---
+# Verify playbook for the default (libvirt) scenario.
+# beanstalkd acceptance (workability proof — the daemon actually serves the
+# queue): package + config file present, service active+enabled (systemctl
+# queries; openrc rc-service on alpine), 11300/tcp listener, version report,
+# and a REAL job round-trip through the ASCII protocol (PUT a job, RESERVE
+# it, assert the payload).
+- name: Verify beanstalkd installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    beanstalkd_config_file: "{{ '/etc/default/beanstalkd' if ansible_os_family == 'Debian' else '/etc/conf.d/beanstalkd' }}"
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert beanstalkd package present
+      ansible.builtin.assert:
+        that:
+          - "'beanstalkd' in ansible_facts.packages"
+        fail_msg: "beanstalkd package is not installed"
+        success_msg: "beanstalkd package is installed"
+
+    - name: Verify | Stat config file
+      ansible.builtin.stat:
+        path: "{{ beanstalkd_config_file }}"
+      register: beanstalkd_conf
+
+    - name: Verify | Assert config file exists
+      ansible.builtin.assert:
+        that:
+          - beanstalkd_conf.stat.exists
+        fail_msg: "{{ beanstalkd_config_file }} is missing"
+        success_msg: "{{ beanstalkd_config_file }} exists"
+
+    - name: Verify | Assert service is active (systemd)
+      ansible.builtin.command: systemctl is-active beanstalkd
+      changed_when: false
+      register: beanstalkd_service_active
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert service is enabled (systemd)
+      ansible.builtin.command: systemctl is-enabled beanstalkd
+      changed_when: false
+      register: beanstalkd_service_enabled
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert beanstalkd service running and enabled (systemd)
+      ansible.builtin.assert:
+        that:
+          - beanstalkd_service_active.stdout | trim == 'active'
+          - beanstalkd_service_enabled.stdout | trim == 'enabled'
+        fail_msg: "beanstalkd service is not running/enabled"
+        success_msg: "beanstalkd service is running and enabled"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert beanstalkd service status (openrc/alpine)
+      # service_facts crashes on openrc — plain rc-service query instead
+      ansible.builtin.command: rc-service beanstalkd status
+      changed_when: false
+      register: beanstalkd_openrc_status
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Assert beanstalkd service started (openrc/alpine)
+      ansible.builtin.assert:
+        that:
+          - beanstalkd_openrc_status.rc == 0
+        fail_msg: "beanstalkd openrc service is not started"
+        success_msg: "beanstalkd openrc service is started"
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Collect TCP listeners (ss)
+      ansible.builtin.command: ss -tln
+      changed_when: false
+      register: beanstalkd_listeners_ss
+      when: ansible_os_family != 'Alpine'
+
+    - name: Verify | Collect TCP listeners (netstat, alpine busybox)
+      ansible.builtin.command: netstat -tln
+      changed_when: false
+      register: beanstalkd_listeners_netstat
+      when: ansible_os_family == 'Alpine'
+
+    - name: Verify | Assert beanstalkd port 11300/tcp is bound
+      vars:
+        beanstalkd_listener_dump: "{{ beanstalkd_listeners_ss.stdout if ansible_os_family != 'Alpine' else beanstalkd_listeners_netstat.stdout }}"
+      ansible.builtin.assert:
+        that:
+          - "':11300' in beanstalkd_listener_dump"
+        fail_msg: "no listener bound on 11300/tcp"
+        success_msg: "beanstalkd listener bound on 11300/tcp"
+
+    # ---- GOLD acceptance: PUT a job, RESERVE it, assert the payload ----
+    # bash /dev/tcp speaks the ASCII beanstalkd protocol without needing nc
+    # (trixie64 base has none); alpine uses busybox nc. put = pri/delay/ttr/
+    # body-length 5 with body "hello"; reserve (single worker connection)
+    # returns RESERVED <id> 5 + the payload. no quit command exists in the
+    # beanstalkd protocol, so the reader needs a bounded timeout (rc 124 is
+    # expected and tolerated — stdout carries the evidence).
+    - name: Verify | Acceptance | PUT a job and RESERVE it through the daemon
+      # nc -w 2 is MANDATORY: the beanstalkd protocol has no quit verb, the
+      # server keeps the connection open, and a bare nc waits for server EOF
+      # forever. /dev/tcp branch bounds its read with timeout (rc 124 from
+      # the reader is expected and tolerated — stdout carries the evidence).
+      ansible.builtin.shell: |
+        if command -v nc >/dev/null 2>&1; then
+          printf 'put 1 0 5 5\r\nhello\r\nreserve\r\n' | nc -w 2 127.0.0.1 11300
+        else
+          exec 3<>/dev/tcp/127.0.0.1/11300
+          printf 'put 1 0 5 5\r\nhello\r\nreserve\r\n' >&3
+          timeout 4 cat <&3
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+      register: beanstalkd_putreserve
+      retries: 3
+      delay: 3
+      until: "'RESERVED' in beanstalkd_putreserve.stdout"
+
+    - name: Verify | Acceptance | Assert the job round-trips
+      vars:
+        beanstalkd_job_id: "{{ (beanstalkd_putreserve.stdout | regex_findall('RESERVED (\\d+) 5') | first) | default('?', true) }}"
+      ansible.builtin.assert:
+        that:
+          - "'INSERTED' in beanstalkd_putreserve.stdout"
+          - "'RESERVED' in beanstalkd_putreserve.stdout"
+          - "'hello' in beanstalkd_putreserve.stdout"
+          - beanstalkd_putreserve.stdout is search('RESERVED ' ~ beanstalkd_job_id ~ ' 5\\r?\\n')
+        fail_msg: "beanstalkd did not serve the enqueued job (INSERTED/RESERVED/payload missing)"
+        success_msg: "beanstalkd served the enqueued job (INSERTED + RESERVED {{ beanstalkd_job_id }} 5 + payload hello round-tripped)"
+
+    - name: Verify | Report beanstalkd version
+      ansible.builtin.command: beanstalkd -v
+      changed_when: false
+      register: beanstalkd_version_out
+
+    - name: Verify | Show beanstalkd version
+      ansible.builtin.debug:
+        msg: "beanstalkd reports {{ beanstalkd_version_out.stdout | trim }} (package {{ ansible_facts.packages['beanstalkd'][0].version | default('n/a') }})"

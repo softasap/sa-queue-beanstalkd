@@ -1,4 +1,10 @@
 ---
 # defaults file for sa-queue-beanstalkd
-  beanstalkd_properties:
-    - {regexp: "^#START=.*", line: "START=yes"}
+
+role_dir: "{{ role_path }}"
+
+# lineinfile patches applied to the family config file:
+#   Debian/Ubuntu  /etc/default/beanstalkd   (BEANSTALKD_OPTS="...")
+#   Alpine         /etc/conf.d/beanstalkd    (BEANSTALKD_OPTS="...")
+# see README for examples
+beanstalkd_properties: []
